@@ -87,6 +87,17 @@ const STORAGE_LOGS: &str = "Skyward/logs";
 const SCREENSHOTS: &str = "DCIM/Screenshots";
 const HELD_SCREENSHOTS: &str = "/skyward/run/screenshots";
 
+/// Where a failed start leaves its logs: the persist partition, which the
+/// phone mounts at `/mnt/vendor/persist` and a recovery reads before anything
+/// is decrypted. Nothing else on the phone is readable while `/data` stays
+/// closed, and the pages that export logs need the data partition open, so
+/// this is the one place a failure can be looked at afterwards.
+const PERSIST_LOGS: &str = "/mnt/vendor/persist/skyward/logs";
+
+/// The persist folder this failure went into; a screenshot taken by hand
+/// afterwards is copied in there too.
+static FAILURE_FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// The panel backlight under /sys/class/backlight.
 struct Backlight {
     path: PathBuf,
@@ -354,7 +365,10 @@ fn list_otg(app: &mut App, folder: String) -> Result<()> {
 }
 
 fn list_place(app: &mut App, place: Place, folder: String) -> Result<()> {
-    let files = read_folder(&in_place(place, &folder)).map_err(|e| format!("{e:#}"));
+    // The picker's own reading: names first, and only what it keeps looked at,
+    // because `/sdcard` is a FUSE mount where each look is a call into another
+    // process (see `read_folder_picker`).
+    let files = read_folder_picker(&in_place(place, &folder)).map_err(|e| format!("{e:#}"));
     app.set_place(place, folder, files, unix_now()?);
     Ok(())
 }
@@ -371,6 +385,179 @@ fn in_place(place: Place, path: &str) -> PathBuf {
     } else {
         top.join(path)
     }
+}
+
+/// Keep the recovery's log and the kernel's where a closed data partition
+/// does not hide them: [`PERSIST_LOGS`] and a folder named for the moment.
+/// Screenshots taken so far are copied there too: they sit in the ramdisk and
+/// a restart would take them. The folder is returned, so the failing page can
+/// be shot into it once it is drawn.
+fn keep_logs_for_failure() -> Result<PathBuf> {
+    let folder = Path::new(PERSIST_LOGS).join(skyward_ui::fmt::stamp(unix_now()?, 0));
+    fs::create_dir_all(&folder).with_context(|| format!("make {}", folder.display()))?;
+    let _ = FAILURE_FOLDER.set(folder.clone());
+    let save = |name: &str, contents: &[u8]| -> Result<()> {
+        let path = folder.join(name);
+        let mut file = fs::File::create(&path).with_context(|| format!("make {}", path.display()))?;
+        file.write_all(contents).with_context(|| format!("write {}", path.display()))?;
+        file.sync_all().with_context(|| format!("write {}", path.display()))
+    };
+    // Only the last few are kept: the persist partition holds tens of
+    // megabytes and cannot be filled.
+    prune_logs();
+    match fs::read(skyward_sys::LOG) {
+        Ok(log) => save("recovery.log", &log)?,
+        Err(e) => {
+            let _ = skyward_sys::kmsg(&format!("the recovery's log is not read: {e:#}"));
+        }
+    }
+    match skyward_sys::kernel_log() {
+        Ok(log) => save("kernel.log", log.as_bytes())?,
+        Err(e) => {
+            let _ = skyward_sys::kmsg(&format!("the kernel's log is not read: {e:#}"));
+        }
+    }
+    // logd's ring buffer: the phone's own programs speak through liblog, and
+    // nothing has ever read that buffer. A service that fails says why there
+    // and nowhere else.
+    match std::process::Command::new("/system/bin/logcat").args(["-d", "-b", "all", "-v", "threadtime"]).output() {
+        Ok(out) if out.status.success() => save("logcat.log", &out.stdout)?,
+        Ok(out) => {
+            let _ = skyward_sys::kmsg(&format!("logcat ended: {}", out.status));
+        }
+        Err(e) => {
+            let _ = skyward_sys::kmsg(&format!("the logd buffer is not read: {e:#}"));
+        }
+    }
+    // The properties the phone's services read to decide how the secure world
+    // is reached: written down rather than guessed at.
+    let mut props = String::new();
+    for name in [
+        "vendor.sys.listeners.registered",
+        "vendor.gatekeeper.is_security_level_spu",
+        "odm.xiaomi.security.tee.rkp_only",
+        "ro.boot.hardware",
+        "ro.boot.hardware.sku",
+        "ro.boot.product.vendor.sku",
+        "ro.boot.slot_suffix",
+    ] {
+        match skyward_sys::prop(name) {
+            Some(value) => props.push_str(&format!("[{name}]: [{value}]\n")),
+            None => props.push_str(&format!("[{name}]: (unset)\n")),
+        }
+    }
+    save("props.txt", props.as_bytes())?;
+    // Which files the phone's services hold open: only they say which channel
+    // a service took. They are still running when this is written.
+    let mut open = String::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else { continue };
+            let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ").trim().to_string();
+            if !["gatekeeper", "keymint", "weaver", "qseecom", "mink", "secure_element"].iter().any(|what| cmdline.contains(what)) {
+                continue;
+            }
+            open.push_str(&format!("== pid {name}: {cmdline}\n"));
+            if let Ok(fds) = fs::read_dir(entry.path().join("fd")) {
+                let mut links: Vec<String> = fds
+                    .flatten()
+                    .map(|fd| {
+                        let slot = fd.file_name().to_string_lossy().into_owned();
+                        let what = fs::read_link(fd.path()).map(|p| p.display().to_string()).unwrap_or_else(|e| format!("({e})"));
+                        format!("  {slot} -> {what}")
+                    })
+                    .collect();
+                links.sort();
+                for line in links {
+                    open.push_str(&line);
+                    open.push('\n');
+                }
+            }
+        }
+    }
+    save("open-files.txt", open.as_bytes())?;
+    // The secure world's way in, under /dev: whether it is there, whose it is
+    // and what may open it, none of it guessed at.
+    let mut nodes = String::new();
+    for dir in ["/dev", "/dev/socket"] {
+        let Ok(entries) = fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !["qsee", "smc", "mink", "tee", "ion", "ssgtzd", "hlos"].iter().any(|what| name.contains(what)) {
+                continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let kind = if meta.is_dir() { "dir" } else { "node" };
+            nodes.push_str(&format!("{dir}/{name} {kind} {:o}\n", <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::mode(&meta.permissions())));
+        }
+    }
+    save("device-nodes.txt", nodes.as_bytes())?;
+    match keep_held_screenshots_in(&folder.join("screenshots")) {
+        Ok(n) if n > 0 => {
+            let _ = skyward_sys::kmsg(&format!("{n} screenshot(s) held were copied into {} too", folder.display()));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            let _ = skyward_sys::kmsg(&format!("the screenshots held are not copied into the persist: {e:#}"));
+        }
+    }
+    let _ = skyward_sys::kmsg(&format!("the logs of this failure are kept at {}", folder.display()));
+    Ok(folder)
+}
+
+/// Copy every screenshot held in the ramdisk into `into`; the originals stay,
+/// so they still move into the gallery's if the partition opens later. Says
+/// how many were copied.
+fn keep_held_screenshots_in(into: &Path) -> Result<usize> {
+    fs::create_dir_all(into).with_context(|| format!("make {}", into.display()))?;
+    let entries = match fs::read_dir(HELD_SCREENSHOTS) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("read {HELD_SCREENSHOTS}")),
+    };
+    let mut copied = 0;
+    for entry in entries {
+        let from = entry.with_context(|| format!("read {HELD_SCREENSHOTS}"))?.path();
+        let Some(name) = from.file_name() else { continue };
+        let to = into.join(name);
+        fs::copy(&from, &to).with_context(|| format!("copy {} to {}", from.display(), to.display()))?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+/// Only the last 5 failures are kept: more would fill the persist partition.
+fn prune_logs() {
+    const KEEP: usize = 5;
+    let Ok(entries) = fs::read_dir(PERSIST_LOGS) else { return };
+    let mut folders: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    if folders.len() <= KEEP {
+        return;
+    }
+    folders.sort();
+    for old in &folders[..folders.len() - KEEP] {
+        let _ = fs::remove_dir_all(old);
+    }
+}
+
+/// Write `frame` as a PNG at `path`, for the persist partition.
+fn save_png_to(path: &Path, frame: &Canvas) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("make {}", parent.display()))?;
+    }
+    let file = fs::File::create(path).with_context(|| format!("make {}", path.display()))?;
+    let mut out = std::io::BufWriter::new(&file);
+    frame.write_png(&mut out).with_context(|| format!("write {}", path.display()))?;
+    out.flush().with_context(|| format!("write {}", path.display()))?;
+    drop(out);
+    file.sync_all().with_context(|| format!("write {}", path.display()))
 }
 
 /// Save the logs chosen into a folder of their own in `into`, named by when
@@ -424,6 +611,20 @@ fn save_screenshot(frame: &Canvas, storage: bool, zone: usize) -> Result<Shot> {
     out.flush().with_context(|| format!("write {}", path.display()))?;
     drop(out);
     file.sync_all().with_context(|| format!("write {}", path.display()))?;
+    // With the data partition still closed the picture is held in memory, and
+    // a copy goes into this failure's persist folder too: a restart would
+    // take the held one.
+    if let (false, Some(base)) = (storage, FAILURE_FOLDER.get()) {
+        let to = base.join("screenshots").join(path.file_name().unwrap_or_default());
+        match fs::copy(&path, &to) {
+            Ok(_) => {
+                let _ = skyward_sys::kmsg(&format!("a copy of the screenshot is kept at {} too", to.display()));
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("a copy of the screenshot is not kept in the persist: {e}"));
+            }
+        }
+    }
     skyward_sys::kmsg(&format!("screenshot saved as {}", path.display()))?;
     Ok(shot)
 }
@@ -960,6 +1161,81 @@ fn read_folder(path: &Path) -> Result<Vec<FileRow>> {
     Ok(rows)
 }
 
+/// The folder at `path` as the page that chooses a file to install lists it:
+/// only folders and the files a package or a picture can be are kept, and the
+/// rest are dropped by name alone.
+///
+/// `/sdcard` in a recovery is a FUSE mount: every `file_type()` or
+/// `symlink_metadata()` is a real call into another process, and a folder of
+/// a few hundred entries takes seconds to tens of seconds (2026-11-28 on the
+/// phone: opening the picker froze the page, with the drawing thread and the
+/// worker both queued on the same FUSE queue). So the first pass reads names
+/// only: one with no extension is taken as a folder (DCIM, Download and
+/// Pictures on `/sdcard` are all like that), and one with an extension is
+/// judged by it. Only what is kept is looked at afterwards, which is a
+/// handful of entries instead of all of them.
+fn read_folder_picker(path: &Path) -> Result<Vec<FileRow>> {
+    read_folder_filtered(path, &|name: &str, dir: bool| {
+        dir || is_picture(name) || name.to_ascii_lowercase().ends_with(".json")
+    })
+}
+
+/// [`read_folder`], keeping only what `keep` says to keep. Each kept entry is
+/// then read as [`read_folder`] reads it, so the page shows a folder's count
+/// and a file's size; one gone by the time it is looked at is left out.
+fn read_folder_filtered(path: &Path, keep: &dyn Fn(&str, bool) -> bool) -> Result<Vec<FileRow>> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let mut kept: Vec<(String, bool)> = Vec::new();
+    for entry in fs::read_dir(path).with_context(|| format!("read {}", path.display()))? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // A name with a dot after its first character has an extension; one
+        // without is taken as a folder, which is what the pickers show.
+        let dot = name.rfind('.');
+        let dir = dot.is_none_or(|at| at == 0);
+        if keep(&name, dir) {
+            kept.push((name, dir));
+        }
+    }
+    let mut rows = Vec::new();
+    for (name, was_folder) in kept {
+        let full = path.join(&name);
+        let meta = match fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(e) if gone(&e) => continue,
+            // The name said folder and it is not: a FUSE mount says so, and
+            // the entry is left out rather than failing the whole page.
+            Err(_) => continue,
+        };
+        let kind = if meta.is_dir() {
+            let items = match fs::read_dir(&full) {
+                Ok(inside) => Some(inside.count()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
+                Err(e) if gone(&e) => continue,
+                Err(_) => None,
+            };
+            FileKind::Folder { items }
+        } else if meta.is_file() {
+            FileKind::File
+        } else {
+            // A pipe, a socket, a device: nothing to install from.
+            continue;
+        };
+        // A name the extension called a file that turned out to be a folder,
+        // or the other way about, still shows as what it is.
+        let _ = was_folder;
+        rows.push(FileRow { name, kind, size: meta.len(), modified: meta.mtime(), mode: meta.mode(), uid: meta.uid(), gid: meta.gid() });
+    }
+    rows.sort_by_key(|r| (!matches!(r.kind, FileKind::Folder { .. }), r.name.to_lowercase()));
+    Ok(rows)
+}
+
+/// Whether `name` is a picture, by its extension.
+fn is_picture(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"].iter().any(|ext| lower.ends_with(ext))
+}
+
 /// The slot's logical partitions and how each shows now, for the mount page.
 /// A mounted partition is in use when a program holds it, or when one of
 /// `services` this phone's build of the hardware runs is run from it: those
@@ -1193,6 +1469,9 @@ struct Pages<'a> {
     started: Instant,
     /// Whether the wait for a touch panel to come up is over.
     touch_known: bool,
+    /// Where the page on screen when a start failed is to be kept, on the
+    /// persist partition: the failure's own record, taken once it is drawn.
+    auto_shot: Option<PathBuf>,
     /// 解密页开始等「部件就绪」的时刻，超时就用现有条件先试一次。
     opening_waited_at: Option<Instant>,
     /// 解密线程开始的时刻，超时判它卡住。
@@ -1507,13 +1786,10 @@ impl<'a> Pages<'a> {
             }
         }
         // The lock kept from before, if any: the settings switch stands on for
-        // what is kept, and off for what is not.
+        // what is kept, and off for what is not. Kept only where a lock was
+        // kept before: keeping it is chosen at the decrypt page, with the risk
+        // of it said first, not taken for granted.
         let remembered = crate::remember::read();
-        // The switch stands on: a lock kept is kept again, and a phone that has
-        // never kept one keeps the next it opens with. Only turning the switch
-        // off leaves a mark, and that mark is what keeps it off.
-        // Kept only where a lock was kept before: keeping it is chosen at the
-        // decrypt page, with the risk of it said first, not taken for granted.
         app.state.remember = remembered.is_some();
         Ok(Pages {
             cfg,
@@ -1528,6 +1804,7 @@ impl<'a> Pages<'a> {
             inputs,
             started,
             touch_known: false,
+            auto_shot: None,
             opening_waited_at: None,
             decrypt_started_at: None,
             control,
@@ -1990,7 +2267,26 @@ impl<'a> Pages<'a> {
                 if let Some(path) = self.dump {
                     fs::write(path, &self.screen.data).with_context(|| format!("write {}", path.display()))?;
                 }
+                // The page a failed start left behind, kept on the persist
+                // partition: what is on the panel now is what to look at.
+                if let Some(path) = self.auto_shot.take() {
+                    match save_png_to(&path, &self.screen) {
+                        Ok(()) => {
+                            let _ = skyward_sys::kmsg(&format!("the failing page is kept as {}", path.display()));
+                        }
+                        Err(e) => {
+                            let _ = skyward_sys::kmsg(&format!("the failing page is not kept: {e:#}"));
+                        }
+                    }
+                }
                 shown = true;
+            }
+            // A panel coming back on may have its controller back in the
+            // state it powers up in: told again what it was told when the
+            // panel was taken in. Once per wake, never on a timer (see
+            // `Inputs::retell_touch`).
+            if self.blanked {
+                self.inputs.retell_touch();
             }
             self.blanked = false;
         } else if !self.blanked {
@@ -2978,16 +3274,22 @@ impl Pages<'_> {
                         Err(e) => skyward_sys::kmsg(&format!("the screen lock was not kept: {e:#}"))?,
                     }
                 }
-                // The screen lock kept from before opens the user's own files
-                // without anyone typing it. A wrong one is not tried again: the
-                // secure world counts it against the user.
-                // 本机不用「记住的密码」自动解密：一律停在解锁页等人输。
                 if !self.tried_remembered && !self.closed.is_empty() {
                     self.tried_remembered = true;
                 }
             }
             decrypt::Ended::Opened(Err(why)) => {
                 skyward_sys::kmsg(&format!("the data partition stays closed: {why}"))?;
+                // The logs and the screenshots so far go to the persist
+                // partition, and the failing page is shot once it is drawn:
+                // with the data partition closed there is nowhere else they
+                // could be taken from the phone.
+                match keep_logs_for_failure() {
+                    Ok(folder) => self.auto_shot = Some(folder.join("screen.png")),
+                    Err(e) => {
+                        let _ = skyward_sys::kmsg(&format!("the logs of this failure are not kept: {e:#}"));
+                    }
+                }
                 // The update the system asked for cannot be read, and
                 // is done with.
                 if self.pending.take().is_some() {
@@ -3032,6 +3334,15 @@ impl Pages<'_> {
                 }
                 self.attempt_was_remembered = false;
                 self.last_credential = None;
+                // Kept on the persist partition as well: a lock that will not
+                // open is a failure too, and what it says is worth having
+                // before a restart.
+                match keep_logs_for_failure() {
+                    Ok(folder) => self.auto_shot = Some(folder.join("screen.png")),
+                    Err(e) => {
+                        let _ = skyward_sys::kmsg(&format!("the logs of this failure are not kept: {e:#}"));
+                    }
+                }
                 self.app.unlock_failed(why, now);
             }
         }
@@ -3874,7 +4185,7 @@ impl Pages<'_> {
 
     /// Back the parts chosen up into `place`. An install still stopping may
     /// yet write; a backup waits for it.
-    fn back_up(&mut self, parts: [bool; 4], place: Place, compress: bool, verify: bool, now: u64) -> Result<()> {
+    fn back_up(&mut self, parts: [bool; 5], place: Place, compress: bool, verify: bool, now: u64) -> Result<()> {
         ensure!(self.backuper.is_none(), "a backup or restore is under way already");
         if self.installer.is_some() {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
@@ -3901,8 +4212,9 @@ impl Pages<'_> {
             made,
             device: self.cfg.device.codename.clone(),
             system: self.info.os_version.clone(),
+            android: self.info.android.clone().filter(|a| !a.is_empty()),
             efs: self.cfg.backup.efs.clone(),
-            skipped: backup::data_skipped(&self.cfg.backup.data_skipped),
+            skipped: backup::data_skipped(&self.cfg.backup.data_skipped, skyward_backup::FORMAT),
         };
         self.backuper = Some(backup::Worker::start(backup::Task::Backup(task))?);
         self.app.backup_started(false, place, verify);
@@ -3911,7 +4223,7 @@ impl Pages<'_> {
 
     /// Restore the parts chosen of the backup `name` in `place`. An install
     /// still stopping may yet write; a restore waits for it.
-    fn restore(&mut self, place: Place, name: &str, parts: [bool; 4], now: u64) -> Result<()> {
+    fn restore(&mut self, place: Place, name: &str, parts: [bool; 5], now: u64) -> Result<()> {
         ensure!(self.backuper.is_none(), "a backup or restore is under way already");
         if self.installer.is_some() {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
@@ -3921,7 +4233,7 @@ impl Pages<'_> {
             folder: backups_in(place).join(name),
             parts,
             device: self.cfg.device.codename.clone(),
-            skipped: backup::data_skipped(&self.cfg.backup.data_skipped),
+            skipped: backup::data_skipped(&self.cfg.backup.data_skipped, skyward_backup::FORMAT),
             detach: detach(self.programs.to_vec()),
         };
         self.backuper = Some(backup::Worker::start(backup::Task::Restore(task))?);

@@ -2,10 +2,11 @@
 //! far it has come.
 
 use anyhow::{ensure, Context, Result};
-use skyward_backup::archive::{self, Skipped};
+use skyward_backup::archive::{self, Others, Skipped};
 use skyward_backup::store::{self, Reader, Stored, Writer};
 use skyward_backup::{Item, Manifest, Part, FORMAT};
 use skyward_block::{mount, BY_NAME};
+use skyward_crypto::data::SHARED_STORAGE;
 use skyward_files::{Cancelled, Ownership};
 use skyward_vab::{Slot, SnapshotState};
 use std::cell::Cell;
@@ -40,7 +41,20 @@ const BOOT: [&str; 8] = ["boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "
 /// The order a restore writes the parts in: what starts the phone and what
 /// it starts, then the baseband's, then the data partition's files, which
 /// take longest.
-const RESTORE_ORDER: [Part; 4] = [Part::Boot, Part::System, Part::Efs, Part::Data];
+const RESTORE_ORDER: [Part; 5] = [Part::Boot, Part::System, Part::Efs, Part::Data, Part::Media];
+
+/// The name the manifest gives the part holding the users' own files.
+const STORAGE: &str = "media";
+
+/// What of internal storage is the apps', from the data partition, and goes
+/// with the data partition's files: each user's Android folder, where an app
+/// keeps files under its own name and as its own user, and the folder the
+/// users share the apps' expansion files in.
+const APPS_FOLDERS: [&str; 2] = ["media/*/Android", "media/obb"];
+
+/// The same from internal storage, which a backup of the users' own files
+/// there leaves out.
+const APPS_FOLDERS_IN_STORAGE: [&str; 2] = ["*/Android", "obb"];
 
 /// What a backup of the data partition leaves out on every phone, and a
 /// restore leaves as it is: internal storage, which is the user's own; the
@@ -75,13 +89,30 @@ const DATA_SKIPPED: [&str; 21] = [
 
 /// What of the data partition backups leave out on this phone: what every
 /// phone's do, and what the phone's own secure world keeps in step.
-pub fn data_skipped(phone: &[String]) -> Vec<String> {
-    DATA_SKIPPED.iter().map(|s| s.to_string()).chain(phone.iter().cloned()).collect()
+/// What of internal storage a backup of the users' own files leaves out: the
+/// apps' folders, which go with the data partition's files, and the backups
+/// kept there, this one among them.
+fn storage_skipped() -> Skipped {
+    let paths: Vec<String> = APPS_FOLDERS_IN_STORAGE.iter().map(|s| s.to_string()).chain([format!("*/{}", skyward_backup::FOLDER)]).collect();
+    Skipped::new(&paths)
+}
+
+pub fn data_skipped(phone: &[String], format: u32) -> Skipped {
+    let skipped = Skipped::new(&DATA_SKIPPED.iter().map(|s| s.to_string()).chain(phone.iter().cloned()).collect::<Vec<_>>());
+    // A backup in the layout before internal storage was a part of its own
+    // took the apps' folders in it with the data partition's files; one in
+    // the layout now leaves them to the part they belong to.
+    match format {
+        skyward_backup::FORMAT_WITHOUT_STORAGE => skipped,
+        _ => skipped.but(&APPS_FOLDERS.map(String::from)),
+    }
 }
 
 pub struct BackupTask {
     /// Which of [`Part::ALL`] to take.
-    pub parts: [bool; 4],
+    pub parts: [bool; 5],
+    /// The Android the system is, as its release reads.
+    pub android: Option<String>,
     /// The folder of backups at the place chosen; this one goes into a
     /// folder of its own there, called `stamp`.
     pub into: PathBuf,
@@ -100,15 +131,15 @@ pub struct BackupTask {
     /// The phone's partitions of the baseband's settings and the sensors'
     /// calibration, and what of the data partition it leaves out.
     pub efs: Vec<String>,
-    pub skipped: Vec<String>,
+    pub skipped: Skipped,
 }
 
 pub struct RestoreTask {
     pub folder: PathBuf,
     /// Which of [`Part::ALL`] to restore.
-    pub parts: [bool; 4],
+    pub parts: [bool; 5],
     pub device: String,
-    pub skipped: Vec<String>,
+    pub skipped: Skipped,
     /// What has to happen before the slot's partitions in super are written
     /// over, as before an update.
     pub detach: skyward_install::Detach,
@@ -209,7 +240,9 @@ impl Worker {
                 End::Refused(why) => format!("backup refused: {why}"),
                 End::Failed(why) => format!("backup failed: {why}"),
             };
-            skyward_sys::kmsg(&said).expect("the kernel log takes a line");
+            // A line the kernel log will not take must not take the worker
+            // down with it: the page would sit on "backing up" for ever.
+            let _ = skyward_sys::kmsg(&said);
             tell(Event::Ended(end));
         })?;
         Ok(Worker { cancel, worker })
@@ -314,11 +347,11 @@ fn no_update() -> Result<()> {
 
 fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<PathBuf> {
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-    let [boot, system, data, efs] = t.parts;
+    let [boot, system, data, media, efs] = t.parts;
     if system {
         no_update()?;
     }
-    let skipped = Skipped::new(&t.skipped);
+    let skipped = &t.skipped;
     let mut plan: Vec<(Part, String, Source, u64)> = Vec::new();
     // What the parts' files take uncompressed: the bytes each holds, and
     // the data partition's archive headers.
@@ -405,7 +438,7 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
         }
         let data_key = if data { Some(data_key()?) } else { None };
         let manifest =
-            Manifest { format: FORMAT, device: t.device.clone(), made: t.made, slot: slot.suffix().into(), system: t.system.clone(), data_key, items };
+            Manifest { format: FORMAT, device: t.device.clone(), made: t.made, slot: slot.suffix().into(), system: t.system.clone(), android: t.android.clone(), data_key, items };
         manifest.write(&folder, t.ownership)?;
         unsafe { libc::sync() };
         Ok(())
@@ -482,6 +515,9 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
                 let size = skyward_block::size_bytes(&device)?;
                 ensure!(size == item.stored.size, "{} holds {size} bytes, and its backup {}", device.display(), item.stored.size);
             }
+            // Internal storage is put back file by file, so there is no
+            // partition whose size has to match.
+            Part::Media => {}
             Part::System => {
                 let size = sizes.iter().find(|(base, _)| *base == item.name).map(|(_, size)| *size);
                 if size != Some(item.stored.size) {
@@ -518,7 +554,7 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
     }
     // Once anything is written, the restore goes on to its end.
     let go_on = AtomicBool::new(false);
-    let skipped = Skipped::new(&t.skipped);
+    let skipped = &t.skipped;
     let mut unmade = Vec::new();
     for (k, item) in items.iter().enumerate() {
         match item.part {
@@ -533,12 +569,20 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
                 skyward_vab::unmap_whole(&whole)?;
                 written?;
             }
+            Part::Media => {
+                let mut telling = Telling::new(tell, k, item.stored.size, false);
+                let read = Cell::new(0);
+                let from = store::Reader::open(&t.folder, &item.stored);
+                let unpacked = archive::unpack(from, Path::new(SHARED_STORAGE), &storage_skipped(), Others::Kept, &go_on, &mut |_| telling.done(read.get()))
+                    .context("put internal storage's files back")?;
+                unmade.extend(unpacked.unmade);
+            }
             Part::Data => {
                 let mut telling = Telling::new(tell, k, item.stored.size, false);
                 let read = Cell::new(0);
                 let mut reader = Reader::open(&t.folder, &item.stored);
                 let from = Counted { inner: &mut reader, read: &read };
-                let unpacked = archive::unpack(from, Path::new(DATA), &skipped, &go_on, &mut |_| telling.done(read.get()))
+                let unpacked = archive::unpack(from, Path::new(DATA), &skipped, Others::Removed, &go_on, &mut |_| telling.done(read.get()))
                     .context("restore the data partition's files")?;
                 io::copy(&mut reader, &mut io::sink()).context("read the rest of the backup")?;
                 reader.check(&item.stored)?;

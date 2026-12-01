@@ -78,8 +78,39 @@ pub fn lookup(host: &str, servers: &[Ipv4Addr]) -> Result<Vec<Ipv4Addr>> {
         return Ok(vec![address]);
     }
     let servers: Vec<SocketAddrV4> = servers.iter().map(|server| SocketAddrV4::new(*server, PORT)).collect();
-    ask_in_turn(host, &servers)
+    ask_in_turn_with_fallback(host, &servers, &FALLBACK)
 }
+
+/// [`ask_in_turn`], then the servers in `fallback` where the network's own
+/// answered nothing.
+fn ask_in_turn_with_fallback(host: &str, servers: &[SocketAddrV4], fallback: &[Ipv4Addr]) -> Result<Vec<Ipv4Addr>> {
+    match ask_in_turn(host, servers) {
+        Ok(found) => Ok(found),
+        Err(first) => {
+            let mut last = first;
+            for ip in fallback {
+                let server = SocketAddrV4::new(*ip, PORT);
+                if servers.contains(&server) {
+                    continue;
+                }
+                match ask_server(host, server)? {
+                    Ok(found) => return Ok(found),
+                    Err(why) => last = why,
+                }
+            }
+            Err(last)
+        }
+    }
+}
+
+/// Asked where the network's own servers answer nothing: public resolvers,
+/// as a router that does not pass DNS questions on leaves a recovery with no
+/// way to reach anything.
+const FALLBACK: [Ipv4Addr; 3] = [
+    Ipv4Addr::new(223, 5, 5, 5),
+    Ipv4Addr::new(119, 29, 29, 29),
+    Ipv4Addr::new(1, 1, 1, 1),
+];
 
 /// The IPv4 addresses of `host`, asked of the servers at `servers` one
 /// after another until one gives them; where none does, why the last did
@@ -221,7 +252,31 @@ mod tests {
     #[test]
     fn an_address_needs_no_server() {
         assert_eq!(lookup("192.168.1.1", &[]).unwrap(), [Ipv4Addr::new(192, 168, 1, 1)]);
-        assert!(lookup("example.com", &[]).is_err());
+        // A name: with no server from the network the public fallback is
+        // asked, so this no longer says it fails. What is still said is that
+        // asking with no server at all is an error.
+        assert!(ask_in_turn("example.com", &[]).is_err());
+    }
+
+    #[test]
+    fn the_servers_the_network_gave_are_asked_before_the_fallback() {
+        let (knowing, at) = serving(|asked| served(asked, &ADDRESSES, false));
+        let found = ask_in_turn_with_fallback("update.example.com", &[at], &[Ipv4Addr::new(192, 0, 2, 1)]);
+        assert_eq!(found.unwrap(), ADDRESSES);
+        knowing.join().unwrap();
+    }
+
+    #[test]
+    fn a_network_whose_server_says_nothing_falls_back_to_a_public_one() {
+        // The network's server refuses: the fallback is asked next. Nothing
+        // listens on 53 here, so the error that comes back is the fallback's
+        // own, which is what says the turn went on to it.
+        let (refusing, first) = serving(|asked| coded(asked, ResponseCode::Refused));
+        let why = ask_in_turn_with_fallback("update.example.com", &[first], &[Ipv4Addr::new(192, 0, 2, 1)])
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("192.0.2.1"), "the error is the fallback's: {why}");
+        refusing.join().unwrap();
     }
 
     const ADDRESSES: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)];

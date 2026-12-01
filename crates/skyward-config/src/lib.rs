@@ -193,6 +193,12 @@ pub struct Firmware {
     /// read-only while the file is read.
     #[serde(default)]
     pub partition: Option<String>,
+    /// The driver works without it. The WiFi one is such a file on some
+    /// phones: `wlan_mac.bin` is written by the running system and is not
+    /// there at all in a phone that has never had its WiFi on, and a driver
+    /// that does not find it makes an address of its own.
+    #[serde(default)]
+    pub optional: bool,
 }
 
 /// The phone maker's update server, which the stock updater asks about the
@@ -484,6 +490,32 @@ pub struct Property {
 }
 
 impl Service {
+    /// One with nothing but a path: for a program Skyward starts itself and
+    /// that is not written in the configuration.
+    ///
+    /// `wpa_supplicant` is such a program: `wlan.rs` starts it itself, its
+    /// binary is under `/vendor/bin/hw/`, and it was never a `[[service]]`.
+    /// So `services::pin()` did not know to lock the files it has mapped into
+    /// memory before anything is installed, and `/vendor` could not be
+    /// unmounted (2026-11-30 on the phone: `unmount /vendor: Device or
+    /// resource busy`).
+    pub fn at(path: impl Into<String>) -> Service {
+        Service {
+            path: path.into(),
+            args: Vec::new(),
+            libraries: Vec::new(),
+            oneshot: false,
+            ready_property: None,
+            ready_service: None,
+            registers: Vec::new(),
+            ready_hardware_service: None,
+            when: None,
+            user: None,
+            groups: Vec::new(),
+            capabilities: Vec::new(),
+        }
+    }
+
     /// Whether the program, or a directory it loads libraries from, is
     /// under `dir`: without what is mounted there it cannot start again.
     pub fn uses(&self, dir: &Path) -> bool {

@@ -163,7 +163,15 @@ mod tests {
         app.key(Key::Back, 0);
         assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::SkywardUpdate)), vec![Effect::CheckSkyward], "a failed check is tried again");
         app.skyward_checked(Ok(skyward_newest(false)));
-        assert!(!app.frame(&f, &i).hits.iter().any(|h| h.action == Action::UpdateSkyward), "nothing newer to update to");
+        // Nothing newer, and the same build can still be downloaded again: a
+        // recovery partition written badly, a slot changed, or wanting the
+        // same version put in afresh.
+        let build = skyward_newest(false).build.expect("the release still has this phone's build");
+        assert_eq!(
+            tap(&mut app, &f, &i, Action::UpdateSkyward),
+            vec![Effect::UpdateSkyward(build)],
+            "the same build is offered again"
+        );
         app.key(Key::Back, 0);
         assert!(tap(&mut app, &f, &i, Action::Open(Screen::SkywardUpdate)).is_empty(), "an answer heard is not asked again");
     }

@@ -10,6 +10,13 @@ use skyward_programs::naming::{self, Does};
 use skyward_programs::phone::{self, Partition, Phone, PARTITIONS};
 use skyward_programs::secure::{self, Step};
 use std::path::Path;
+use std::time::Duration;
+
+/// How long a program of the phone's own that cannot come up here gets to say
+/// it is ready. The chain after it is what the decrypt page waits on, and
+/// these are known to fail: the secure element's binary is not in this
+/// recovery at all.
+const OPTIONAL_KEY_WAIT: Duration = Duration::from_secs(2);
 
 /// What the partitions of an installed system say that the recovery acts
 /// on.
@@ -145,7 +152,13 @@ pub fn start(steps: &[Step], libraries: Option<&Path>) -> Result<()> {
                     }
                 }
                 if optional {
-                    if let Err(e) = crate::services::start(std::slice::from_ref(&program), libraries) {
+                    // A short wait: these cannot come up here at all, and the
+                    // decrypt page waits behind the whole chain. The secure
+                    // element's own binary is not in this recovery, so it was
+                    // twenty seconds of "verifying" before the password could
+                    // be asked for (2026-12-02 on the phone).
+                    let waited = crate::services::start_waiting(std::slice::from_ref(&program), libraries, OPTIONAL_KEY_WAIT);
+                    if let Err(e) = waited {
                         skyward_sys::kmsg(&format!("optional key step {path} did not come up: {e:#}"))?;
                     }
                 } else {

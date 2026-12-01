@@ -314,6 +314,32 @@ where
     read_opt(path)?.map(|s| parse(&s, what)).transpose()
 }
 
+/// Read an unsigned capacity, taking a negative for "not yet there".
+///
+/// Some kernels report `charge_full` before it is ready as a negative number
+/// (2026-11-30 on the phone: `-1937387632`). Parsing that as a `u64` fails and
+/// takes the whole `Battery` with it, though only the capacity display needs it
+/// and the charge check before installing does not.
+fn parse_positive(path: impl AsRef<Path>) -> Result<Option<u64>> {
+    let Some(text) = read_opt(path)? else { return Ok(None) };
+    let text = text.trim();
+    // A minus sign, or anything that is not a number, is taken as no value.
+    if text.starts_with('-') {
+        return Ok(None);
+    }
+    Ok(text.parse::<u64>().ok())
+}
+
+/// Read an integer that is only shown: one that is not there, or that is a
+/// value nothing can make sense of, is taken as no value.
+///
+/// These must not take the whole `Battery` down with them: the charge check
+/// before installing asks for `level` and `charge`, and a bad value in a field
+/// only the specs page shows must not stop an install.
+fn parse_lenient<T: FromStr>(path: impl AsRef<Path>) -> Option<T> {
+    read_opt(path).ok().flatten().and_then(|s| s.trim().parse::<T>().ok())
+}
+
 fn cpu(root: &Path) -> Result<Cpu> {
     let ids = cpulist(&read(root.join("possible"))?)?;
     let mut max_khz: Option<u32> = None;
@@ -420,18 +446,30 @@ fn battery(root: &Path) -> Result<Option<Battery>> {
         other => bail!("{}: status {other:?}", dir.display()),
     };
     Ok(Some(Battery {
+        // `capacity` and `status` are the two the charge check needs: a
+        // value missing there is worth saying.
         level: parse(&read(dir.join("capacity"))?, "capacity")?,
         charge,
-        temp: parse_opt(dir.join("temp"), "temp")?,
+        // Everything below is shown and nothing else: one that cannot be read
+        // must not take the whole battery down, since the charge check before
+        // installing reads the same `Battery` (2026-11-30 on the phone).
+        temp: parse_lenient(dir.join("temp")),
         health: read_opt(dir.join("health"))?,
-        cycles: parse_opt(dir.join("cycle_count"), "cycle_count")?,
-        design: parse_opt(dir.join("charge_full_design"), "charge_full_design")?,
-        full: parse_opt(dir.join("charge_full"), "charge_full")?,
-        voltage: parse_opt(dir.join("voltage_now"), "voltage_now")?,
-        current: parse_opt(dir.join("current_now"), "current_now")?,
+        cycles: parse_lenient(dir.join("cycle_count")),
+        // A design capacity may be as unready as the full one.
+        design: parse_positive(dir.join("charge_full_design"))?,
+        // Some phones report `charge_full` as a negative number before it is
+        // ready (-1937387632 on the phone), as if an unset `u32` had been read
+        // as signed. Parsing that as a `u64` says "invalid digit found in
+        // string" and the whole battery goes unread, so the charge check
+        // before installing fails too. A negative one means "not ready yet":
+        // taken as no value, it stops holding anything else up.
+        full: parse_positive(dir.join("charge_full"))?,
+        voltage: parse_lenient(dir.join("voltage_now")),
+        current: parse_lenient(dir.join("current_now")),
         // How quickly the charger charges: 0 normally, then fast, flash,
         // turbo and super, which the stock SystemUI all counts quick.
-        quick: parse_opt::<u8>(root.with_file_name("qcom-battery").join("quick_charge_type"), "quick_charge_type")?.is_some_and(|k| (1..=4).contains(&k)),
+        quick: parse_lenient::<u8>(root.with_file_name("qcom-battery").join("quick_charge_type")).is_some_and(|k| (1..=4).contains(&k)),
         plugged,
     }))
 }
@@ -544,5 +582,36 @@ mod tests {
         assert!(!said_online(Err(Error::from(ErrorKind::WouldBlock))).unwrap(), "Qualcomm's USB-C connector early in a boot");
         assert!(!said_online(Err(Error::from(ErrorKind::NotFound))).unwrap(), "a supply without the file");
         assert!(said_online(Err(Error::from(ErrorKind::PermissionDenied))).is_err(), "anything else is an error");
+    }
+
+    #[test]
+    fn a_negative_charge_full_does_not_stop_the_battery_from_being_read() {
+        // The phone's kernel reports charge_full before it is ready as
+        // -1937387632, which no u64 takes.
+        let class = tempfile::tempdir().unwrap();
+        let supplies = class.path().join("power_supply");
+        let bat = supplies.join("battery");
+        fs::create_dir_all(&bat).unwrap();
+        for (name, value) in [
+            ("type", "Battery"),
+            ("status", "Discharging"),
+            ("capacity", "71"),
+            ("charge_full", "-1937387632"),
+            ("charge_full_design", "-1"),
+            ("cycle_count", "not a number"),
+            ("voltage_now", "4400000"),
+        ] {
+            fs::write(bat.join(name), format!("{value}\n")).unwrap();
+        }
+        let b = battery(&supplies).unwrap().expect("a battery");
+        assert_eq!(b.level, 71, "the level is still read");
+        assert_eq!(b.full, None, "a negative capacity is not yet a value");
+        assert_eq!(b.design, None);
+        assert_eq!(b.cycles, None, "a value nothing can parse is no value");
+        assert_eq!(b.voltage, Some(4_400_000), "a good field is still read");
+
+        // The two the charge check needs still say when they are missing.
+        fs::remove_file(bat.join("capacity")).unwrap();
+        assert!(battery(&supplies).is_err(), "a battery with no level is an error");
     }
 }

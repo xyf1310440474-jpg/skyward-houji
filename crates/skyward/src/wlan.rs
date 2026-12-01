@@ -695,22 +695,38 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
 }
 
 /// Put a file the driver asks for where the firmware loader looks.
+///
+/// One the configuration marks optional that cannot be read is said and left
+/// out: the driver works without it, and stopping here would keep the whole
+/// radio from coming up.
 fn place(file: &Firmware) -> Result<()> {
     let to = Path::new(FIRMWARE).join(&file.name);
     let dir = to.parent().expect("a firmware file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
-    let bytes = match &file.partition {
-        None => fs::read(&file.path).with_context(|| format!("read {}", file.path))?,
+    let bytes = match read_firmware(file) {
+        Ok(bytes) => bytes,
+        Err(e) if file.optional => {
+            let _ = skyward_sys::kmsg(&format!("{} is not there, and the driver works without it: {e:#}", file.name));
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    fs::write(&to, bytes).with_context(|| format!("write {}", to.display()))
+}
+
+/// The bytes of the file `file` names, read from wherever it says.
+fn read_firmware(file: &Firmware) -> Result<Vec<u8>> {
+    match &file.partition {
+        None => fs::read(&file.path).with_context(|| format!("read {}", file.path)),
         Some(partition) => {
             let at = Path::new(PARTITIONS).join(partition);
             fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
             skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
             let read = fs::read(at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
             skyward_block::mount::umount(&at)?;
-            read?
+            read
         }
-    };
-    fs::write(&to, bytes).with_context(|| format!("write {}", to.display()))
+    }
 }
 
 /// Start the supplicant on the interface, and wait for its control socket.

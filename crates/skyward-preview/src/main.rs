@@ -1158,47 +1158,13 @@ fn main() -> Result<()> {
         (34.0 * ppd).round() as u32,
     )
     .ok();
-    // The lock typed in on the decrypt page, and the risk of keeping it put
-    // before the switch that does.
-    for (name, dark, risk) in [("232-decrypt-typed-light", false, false), ("233-decrypt-risk-light", false, true)] {
+    // The lock typed in on the decrypt page.
+    for (name, dark) in [("232-decrypt-typed-light", false), ("233-decrypt-typed-dark", true)] {
         let mut app = App::new(Screen::Decrypt, w, h, ppd);
         app.state.lang = lang;
         app.state.dark = dark;
         app.state.data = Data::Locked { user: 0, keys: Keys::Letters, checking: false };
         app.state.code = "19930613".into();
-        if risk {
-            app.state.asking_remember = true;
-        }
-        app.set_screen_corners(cfg.display.corner_radius as f32);
-        let mut c = Canvas::new(w, h);
-        app.compose(&mut c, &fonts, &info, CLOCK, 0);
-        let path = out.join(format!("{name}.png"));
-        write_png(&path, &c)?;
-        println!("wrote {}", path.display());
-    }
-    // The decrypt page once the partition is open: the kept lock is shown
-    // there, and dropped from there.
-    for (name, dark, kept) in [
-        ("234-decrypt-open-kept-light", false, true),
-        ("235-decrypt-open-not-kept-light", false, false),
-    ] {
-        let mut app = App::new(Screen::Decrypt, w, h, ppd);
-        app.state.lang = lang;
-        app.state.dark = dark;
-        app.state.data = Data::Open;
-        app.state.remember = kept;
-        app.set_screen_corners(cfg.display.corner_radius as f32);
-        let mut c = Canvas::new(w, h);
-        app.compose(&mut c, &fonts, &info, CLOCK, 0);
-        let path = out.join(format!("{name}.png"));
-        write_png(&path, &c)?;
-        println!("wrote {}", path.display());
-    }
-    for (name, dark) in [("230-keep-lock-risk-light", false), ("231-keep-lock-risk-dark", true)] {
-        let mut app = App::new(Screen::Settings, w, h, ppd);
-        app.state.lang = lang;
-        app.state.dark = dark;
-        app.state.asking_remember = true;
         app.set_screen_corners(cfg.display.corner_radius as f32);
         let mut c = Canvas::new(w, h);
         app.compose(&mut c, &fonts, &info, CLOCK, 0);

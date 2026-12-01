@@ -198,6 +198,9 @@ pub struct Inputs {
     touch_written_at: Option<Instant>,
     /// 已经写过几次。
     touch_write_tries: u32,
+    /// The moment the program started: when the touchscreen turned up is
+    /// counted from it, which is what "not touchable at first" is about.
+    started: Instant,
     w: f32,
     h: f32,
 }
@@ -224,6 +227,7 @@ impl Inputs {
             touch_writes,
             touch_written_at: None,
             touch_write_tries: 0,
+            started: Instant::now(),
             w: w as f32,
             h: h as f32,
         };
@@ -268,11 +272,45 @@ impl Inputs {
             }
         }
         let _ = skyward_sys::kmsg(&format!(
-            "{} input devices under /dev/input, a touch panel {} among them",
+            "{} input devices under /dev/input, a touch panel {} among them{}",
             self.seen.len(),
-            if self.panel.is_some() { "is" } else { "is not" }
+            if self.panel.is_some() { "is" } else { "is not" },
+            // The touchscreen is a driver module away from being there: how
+            // long after the start this scan found it is what "not touchable
+            // at first" is about.
+            match self.panel.is_some() {
+                true => format!(" ({} ms after the ui started)", self.started.elapsed().as_millis()),
+                false => String::new(),
+            }
         ));
         Ok(())
+    }
+
+    /// Tell the touchscreen again what it was told when its panel was taken
+    /// in: called as the panel comes back on, since a panel's driver may put
+    /// the controller back into the state it powers up in as the panel comes
+    /// back from sleep, and `/dev/input` does not change when it does.
+    ///
+    /// Written once per wake, not on a timer: the touch drivers here
+    /// (synaptics_tcm2, nt38773_touch) turn the controller's interrupt off and
+    /// back on for every write to `enable_touch_raw` — every write is an
+    /// `Interrupt disabled` in the kernel log — so a periodic rewrite would
+    /// cut touch reporting on the very rhythm it was meant to protect, and a
+    /// tap landing on that moment is lost.
+    ///
+    /// A write that fails is not fatal: the node may be gone if the module
+    /// was unloaded, or not be there yet.
+    pub fn retell_touch(&self) {
+        for w in &self.touch_writes {
+            match fs::write(&w.path, &w.value) {
+                Ok(()) => {
+                    let _ = skyward_sys::kmsg(&format!("wrote {} to {} for the touchscreen again", w.value, w.path));
+                }
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!("{} is not written for the touchscreen again: {e}", w.path));
+                }
+            }
+        }
     }
 
     /// Take the device at `path` as the panel, telling the touchscreen what the
@@ -331,7 +369,9 @@ impl Inputs {
             return Ok(false);
         }
         let Some((path, dev)) = self.spare_panel.take() else { return Ok(false) };
-        skyward_sys::kmsg(&format!("{} is taken as the panel though it is not marked direct", path.display()))?;
+        // Said, but not fatal: a log the kernel will not take must not cost
+        // the panel this method exists to take.
+        let _ = skyward_sys::kmsg(&format!("{} is taken as the panel though it is not marked direct", path.display()));
         self.take_panel(path, dev)?;
         Ok(true)
     }

@@ -400,15 +400,19 @@ pub fn release_partitions(slot: Slot, busy: &[PathBuf]) -> Result<()> {
             mount::umount_detach_over(&m.mount_point)?;
         } else {
             // A shared mount (propagation) reports EBUSY on a plain umount
-            // even with no process holding it. Fall back to a lazy detach,
-            // which succeeds for such mounts; keep the ordinary path otherwise.
-            // A lazily detached mount keeps its device-mapper device referenced
-            // until the lazy refs drain, so unmap would report EBUSY too; skip
-            // it here, exactly as the busy branch does.
-            if mount::umount_over(&m.mount_point).is_err() {
-                mount::umount_detach_over(&m.mount_point)?;
-            } else {
-                snapshots::unmap_snapshot(&m.partition)?;
+            // even with no process holding it. Fall back to a lazy detach
+            // only for that: any other reason a plain umount fails is a real
+            // one, and detaching anyway would hide it. A lazily detached
+            // mount keeps its device-mapper device referenced until the lazy
+            // refs drain, so unmap would report EBUSY too; it is skipped
+            // here, exactly as the busy branch does.
+            match mount::umount_over(&m.mount_point) {
+                Ok(()) => snapshots::unmap_snapshot(&m.partition)?,
+                Err(e) if is_busy(&e) => {
+                    eprintln!("{} is in use, so it only leaves the tree: {e:#}", m.mount_point.display());
+                    mount::umount_detach_over(&m.mount_point)?;
+                }
+                Err(e) => return Err(e).with_context(|| format!("unmount {}", m.mount_point.display())),
             }
         }
     }
@@ -418,6 +422,18 @@ pub fn release_partitions(slot: Slot, busy: &[PathBuf]) -> Result<()> {
 /// Undo `mount_partitions`: unmount the slot's partitions where their own
 /// device is what shows, remove their device-mapper devices, and unmount
 /// /metadata.
+/// Whether the error, or what it was caused by, says the mount is in use: a
+/// plain unmount of a shared mount fails that way with no process holding it,
+/// and so does one whose files are still open.
+fn is_busy(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            .is_some_and(|code| code == libc::EBUSY || code == libc::EAGAIN)
+    })
+}
+
 pub fn unmount_partitions(slot: Slot) -> Result<()> {
     let md = skyward_lp::read(&super_device(), slot.number())?;
     for p in slot_partitions(&md, slot).into_iter().rev() {
@@ -429,4 +445,32 @@ pub fn unmount_partitions(slot: Slot) -> Result<()> {
         mount::umount(metadata)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plain unmount of a shared mount fails with EBUSY even with nothing
+    /// holding it, which is the one case a lazy detach is for.
+    #[test]
+    fn being_in_use_is_told_by_the_error_or_what_caused_it() {
+        let busy = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EBUSY));
+        assert!(is_busy(&busy), "EBUSY is in use");
+        let again = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EAGAIN));
+        assert!(is_busy(&again), "EAGAIN is in use too");
+        // The error the mount code gives is wrapped: the cause is what says.
+        let wrapped = busy.context("unmount /vendor");
+        assert!(is_busy(&wrapped), "a wrapped EBUSY is still EBUSY");
+    }
+
+    /// Anything else is a real failure, and detaching anyway would hide it.
+    #[test]
+    fn a_failure_that_is_not_being_in_use_is_not_taken_for_one() {
+        for code in [libc::EINVAL, libc::EPERM, libc::ENOENT] {
+            let e = anyhow::Error::new(std::io::Error::from_raw_os_error(code));
+            assert!(!is_busy(&e), "{code} is not being in use");
+        }
+        assert!(!is_busy(&anyhow::anyhow!("the device is not there")), "a plain message says nothing of being in use");
+    }
 }

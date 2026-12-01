@@ -9,7 +9,7 @@ pub const GROUP_FILES: [&str; 2] = ["/vendor/etc/group", "/odm/etc/group"];
 /// The accounts Android fixes once and for all. The rules, and the init
 /// scripts of the phone's own programs, name them rather than their
 /// numbers, and a recovery has no list of its own to look them up in.
-const ACCOUNTS: [(&str, u32); 33] = [
+const ACCOUNTS: [(&str, u32); 34] = [
     ("root", 0),
     ("system", 1000),
     ("radio", 1001),
@@ -42,6 +42,8 @@ const ACCOUNTS: [(&str, u32); 33] = [
     ("readproc", 3009),
     ("wakelock", 3010),
     ("uhid", 3011),
+    // The secure element's socket is given to it (upstream PR #100).
+    ("inet", 3003),
     ("nobody", 9999),
 ];
 

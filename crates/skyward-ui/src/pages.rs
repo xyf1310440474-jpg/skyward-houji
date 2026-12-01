@@ -2012,8 +2012,13 @@ pub fn backup(cx: &Ctx) -> Frame {
         ],
     });
     let boot = l.pick(["boot、init_boot、vendor_boot、dtbo、vbmeta 和 recovery", "boot、init_boot、vendor_boot、dtbo、vbmeta 和 recovery", "boot, init_boot, vendor_boot, dtbo, vbmeta and recovery"]);
+    let media = l.pick([
+        "照片、音乐和下载的文件，应用自己的目录除外",
+        "相片、音樂和下載的檔案，應用程式自己的目錄除外",
+        "Photos, music and downloads, without the apps' own folders",
+    ]);
     let modem = l.pick(["IMEI、基带设置和传感器校准数据", "IMEI、基頻設定和感應器校正資料", "IMEI, modem settings and sensor calibration"]);
-    let subs = [boot, system, data, modem];
+    let subs = [boot, system, data, media, modem];
     let rows: Vec<Row> = BACKUP_PARTS
         .iter()
         .zip(subs)
@@ -2021,7 +2026,8 @@ pub fn backup(cx: &Ctx) -> Frame {
         .map(|(k, (name, sub))| Row::new(l.pick(*name)).subtitle(sub).trail(Trail::Check(s.backup[k])))
         .collect();
     let parts = widgets::list(&mut c, t, f, y, &rows);
-    out.extend(hits(&parts.rows, &[0, 1, 2, 3].map(Action::BackupPart)));
+    let ticked: Vec<Action> = (0..BACKUP_PARTS.len()).map(Action::BackupPart).collect();
+    out.extend(hits(&parts.rows, &ticked));
     let y = widgets::section(&mut c, t, f, parts.bottom, l.pick(["存放位置", "存放位置", "Save to"]));
     let storage = match (s.data.storage_open(), i.storage.free.map(fmt::gb)) {
         (true, Some(free)) => tr!(l, "剩余 {free}", "剩餘 {free}", "{free} free"),
@@ -3644,7 +3650,12 @@ fn skyward_online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
         ),
     };
     let y = widgets::list(c, t, f, y, &[Row::new(&title).icon(GREEN, Icon::Install).subtitle(&detail).trail(Trail::None)]).bottom;
-    if !newest.newer || newest.build.is_none() {
+    // With nothing newer, the same build is still worth downloading again: a
+    // recovery partition written badly, a slot changed, or simply wanting the
+    // same version put in afresh. The row says what it does, and goes through
+    // the same download, check and write as an update does.
+    let again = !newest.newer;
+    if newest.build.is_none() {
         return y;
     }
     match &s.skyward_job {
@@ -3713,7 +3724,10 @@ fn skyward_online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
                 Some(SkywardEnd::Updated(_)) => unreachable!("an update that went in shows how it did"),
                 None => {}
             }
-            let mut row = Row::new(l.pick(["下载并更新", "下載並更新", "Download and update"]));
+            let mut row = Row::new(match again {
+                true => l.pick(["重新下载并更新", "重新下載並更新", "Download and update again"]),
+                false => l.pick(["下载并更新", "下載並更新", "Download and update"]),
+            });
             if !s.online() {
                 row = row.subtitle(l.pick(WLAN_FIRST));
             }

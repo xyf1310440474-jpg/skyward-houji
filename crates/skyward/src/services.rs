@@ -58,6 +58,18 @@ const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 /// `libraries` is a directory of shared libraries every one of them may
 /// need, searched after whatever it names itself.
 pub fn start(programs: &[Started], libraries: Option<&Path>) -> Result<()> {
+    start_waiting(programs, libraries, READY_TIMEOUT)
+}
+
+/// [`start`], where a program gets `wait` to say it is ready rather than
+/// [`READY_TIMEOUT`].
+///
+/// A program the phone's own partitions name that cannot come up here at all
+/// is given a short wait: the secure element's service is one, its binary
+/// missing from this recovery, and waiting the whole time for it held the
+/// decrypt page on "verifying" for twenty seconds before the password could
+/// even be asked for (2026-12-02 on the phone).
+pub fn start_waiting(programs: &[Started], libraries: Option<&Path>, wait: Duration) -> Result<()> {
     let known = accounts();
     for program in programs {
         let (s, who, given) = readied(program, libraries, &known)?;
@@ -84,7 +96,7 @@ pub fn start(programs: &[Started], libraries: Option<&Path>) -> Result<()> {
         let name = Path::new(&s.path).file_name().map_or_else(|| s.path.clone(), |n| n.to_string_lossy().into_owned());
         thread::Builder::new().name(name).spawn(move || supervise(&s, &who, &given)).context("start a supervising thread")?;
         let waited = Instant::now();
-        ready(&waiting)?;
+        ready(&waiting, wait)?;
         // How long this program took to say it was up, which is what the
         // bring-up waits on, one program after another.
         skyward_sys::kmsg(&format!("{} was ready in {:.2} s", waiting.path, waited.elapsed().as_secs_f64()))?;
@@ -125,7 +137,10 @@ fn readied(program: &Started, libraries: Option<&Path>, known: &HashMap<String, 
 /// Start the program, wait until it ends and give how it ended.
 fn to_its_end(s: &Service, who: &Credentials, given: &Given) -> Result<ExitStatus> {
     let handed = given.make()?;
-    command(s, who, given, &handed).status().with_context(|| format!("run {}", s.path))
+    // A program that runs once is waited on to its end, so nothing here would
+    // read its stderr: it goes where it always did, not into a pipe no one
+    // holds.
+    command(s, who, given, &handed, false).status().with_context(|| format!("run {}", s.path))
 }
 
 /// What init hands a program as it starts it besides what its line gives
@@ -326,18 +341,22 @@ fn set_capabilities(mask: u64) -> io::Result<()> {
     }
 }
 
-/// Wait until the program has what it says it will be ready with.
-fn ready(s: &Service) -> Result<()> {
+/// Wait until the program has what it says it will be ready with, for no
+/// longer than `wait`.
+fn ready(s: &Service, wait: Duration) -> Result<()> {
     let waited_on = match (&s.ready_property, &s.ready_service, &s.ready_hardware_service) {
         (Some(p), _, _) => format!("set no {p}"),
         (_, Some(n), _) => format!("registered no {n}"),
         (_, _, Some(n)) => format!("registered no {n}"),
         _ => return Ok(()),
     };
-    let until = Instant::now() + READY_TIMEOUT;
+    let until = Instant::now() + wait;
     loop {
+        // A property set to "0" or "false" is one that has not been set to
+        // what it will be: some programs write a placeholder before they are
+        // ready, and taking that as ready starts the next program too early.
         if let Some(name) = &s.ready_property
-            && skyward_sys::prop(name).is_some_and(|v| !v.is_empty())
+            && skyward_sys::prop(name).is_some_and(|v| !v.is_empty() && !matches!(v.trim(), "0" | "false"))
         {
             return Ok(());
         }
@@ -354,7 +373,7 @@ fn ready(s: &Service) -> Result<()> {
             return Ok(());
         }
         if Instant::now() >= until {
-            bail!("{} {waited_on} in {} seconds", s.path, READY_TIMEOUT.as_secs());
+            bail!("{} {waited_on} in {} seconds", s.path, wait.as_secs());
         }
         thread::sleep(READY_POLL);
     }
@@ -381,11 +400,48 @@ fn supervise(s: &Service, who: &Credentials, given: &Given) -> ! {
 /// Start the program and wait for it to end.
 fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
     let handed = given.make()?;
-    let mut child = command(s, who, given, &handed).spawn().with_context(|| format!("start {}", s.path))?;
+    let mut child = command(s, who, given, &handed, true).spawn().with_context(|| format!("start {}", s.path))?;
     // The program has its sockets now, and as init does, the recovery
     // keeps none of them open itself.
     drop(handed);
+    // A program that stays running used to keep its stderr to itself until it
+    // ended, which is never: what it says while it fails was lost, and only
+    // the layer above said anything at all (2026-12-01). Each line now goes
+    // to the kernel log as it is written, at most `SAYS` of them, so that
+    // wpa_supplicant and logd cannot flush the ring buffer away.
+    const SAYS: usize = 160;
+    let name = Path::new(&s.path).file_name().map_or_else(|| s.path.clone(), |n| n.to_string_lossy().into_owned());
+    let said = child.stderr.take().map(|err| {
+        thread::spawn(move || {
+            let mut kept: Vec<String> = Vec::new();
+            let mut said = 0;
+            for line in io::BufRead::lines(io::BufReader::new(err)).map_while(std::result::Result::ok) {
+                if said < SAYS {
+                    said += 1;
+                    let _ = skyward_sys::kmsg(&format!("{name} said: {line}"));
+                    if said == SAYS {
+                        let _ = skyward_sys::kmsg(&format!("{name} said: the rest is not kept"));
+                    }
+                }
+                kept.push(line);
+                if kept.len() > 6 {
+                    kept.remove(0);
+                }
+            }
+            if !kept.is_empty() {
+                let _ = skyward_sys::kmsg(&format!("{name} said last: {}", kept.join(" | ")));
+            }
+        })
+    });
     let status = child.wait().context("wait for it")?;
+    // The reading thread is not joined: what it reads is a pipe, and a
+    // program that starts others hands the pipe on to them, so the pipe is
+    // still open after this one has ended and the reader would wait for an
+    // end that comes when the last of them goes. Joining it held the start of
+    // the phone's key programs up for as long as those outlived it (2026-12-02
+    // on the phone: the recovery sat on the decrypt page for minutes, never
+    // reaching the key programs). It ends by itself once the pipe closes.
+    drop(said);
     Ok(format!("pid {} ended: {status}", child.id()))
 }
 
@@ -395,9 +451,12 @@ fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
 /// variable that names it, finding its libraries where it names them, and
 /// as `who`. Where init sets it folders of libraries of its own, they are
 /// searched after those it is given here.
-fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, OwnedFd)]) -> Command {
+fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, OwnedFd)], hears: bool) -> Command {
     let mut cmd = Command::new(&s.path);
-    cmd.args(&s.args).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // `hears` says whether the caller reads what the program says on its
+    // stderr: a pipe nothing reads fills up and stops the program.
+    let errors = if hears { Stdio::piped() } else { Stdio::null() };
+    cmd.args(&s.args).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(errors);
     let mut libraries = s.libraries.clone();
     for (name, value) in &given.environment {
         match name == LIBRARY_PATH {
@@ -441,7 +500,25 @@ pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
     // A program run once has ended, and one between restarts has nothing in
     // memory to keep either.
     for s in services.iter().filter(|s| !s.oneshot) {
-        let Some(pid) = running(&s.path) else { continue };
+        // Found by its whole path first, then by its name alone: the path
+        // `/proc/PID/exe` gives is not always the string the configuration
+        // holds (an overlay, a symbolic link, KernelSU's unmount namespace
+        // all change it), and what is locked is which files the process has
+        // mapped, not how the configuration writes its path (2026-11-30 on
+        // the phone: not one `kept` line, and `/vendor` would not unmount).
+        let pid = match running(&s.path) {
+            Some(pid) => pid,
+            None => match Path::new(&s.path).file_name().and_then(|n| n.to_str()).and_then(running_named) {
+                Some(pid) => {
+                    let _ = skyward_sys::kmsg(&format!("pin: {} is found by its name, not its path", s.path));
+                    pid
+                }
+                None => {
+                    let _ = skyward_sys::kmsg(&format!("pin: nothing runs {}", s.path));
+                    continue;
+                }
+            },
+        };
         let process = Process::new(pid as i32).with_context(|| format!("open process {pid}"))?;
         for map in process.maps().with_context(|| format!("read the mappings of {}", s.path))? {
             if let MMapPath::Path(p) = map.pathname {
@@ -454,10 +531,24 @@ pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
             }
         }
     }
+    // What this list found and locked, said for the log: with nothing here,
+    // a partition that will not unmount has no explanation at all (2026-11-30).
+    let _ = skyward_sys::kmsg(&format!(
+        "pin: {} program(s) named, {} file(s) in their maps and open files",
+        services.len(),
+        files.len()
+    ));
     let mut busy: Vec<PathBuf> = Vec::new();
     for file in files {
-        let Some(m) = mounted.iter().find(|m| file.starts_with(&m.mount_point)) else { continue };
-        if !fs::metadata(&file).with_context(|| format!("stat {}", file.display()))?.is_file() {
+        let Some(m) = mounted.iter().find(|m| file.starts_with(&m.mount_point)) else {
+            let _ = skyward_sys::kmsg(&format!("pin: {} is not on a slot partition", file.display()));
+            continue;
+        };
+        // All that is asked is that the file can still be stat'd, not that it
+        // is a regular file: names like `(deleted)` turn up in
+        // `/proc/PID/maps` too, and they hold a partition just as well.
+        if fs::metadata(&file).is_err() {
+            let _ = skyward_sys::kmsg(&format!("pin: {} cannot be stat'd", file.display()));
             continue;
         }
         lock(&file)?;
@@ -515,6 +606,15 @@ pub fn reachable() -> bool {
         Ok(binder) => skyward_binder::service::find(&binder, "android.os.IServiceManager").is_ok(),
         Err(_) => false,
     }
+}
+
+/// A process already running the program called `name`, wherever it is.
+fn running_named(name: &str) -> Option<u32> {
+    fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
+        let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+        let exe = fs::read_link(e.path().join("exe")).ok()?;
+        (exe.file_name()? == name).then_some(pid)
+    })
 }
 
 /// A process already running `path`.
