@@ -117,6 +117,44 @@ struct Packing<'a> {
     progress: &'a mut dyn FnMut(u64),
 }
 
+/// Writes the extended headers a tar header cannot hold, one record per
+/// attribute: `<len> <key>=<value>\n`. The `len` counts the whole record,
+/// digits included, as POSIX pax requires. Values that would break a reader
+/// that reads pax by lines (a `\n` inside a binary xattr, or a NUL) are left
+/// out; only binary xattrs (SELinux hashes, incfs metadata) carry those, and
+/// dropping them keeps the archive parseable by both this reader and libarchive.
+fn append_pax<W: Write>(b: &mut Builder<W>, records: &[(String, Vec<u8>)]) -> io::Result<()> {
+    let mut data = Vec::new();
+    for (key, value) in records {
+        if value.iter().any(|&byte| byte == b'\n' || byte == 0) {
+            continue;
+        }
+        let rest = key.len() + value.len() + 3;
+        let mut digits = 1;
+        let mut len = rest + digits;
+        loop {
+            let want = len.to_string().len();
+            if want == digits {
+                break;
+            }
+            digits = want;
+            len = rest + digits;
+        }
+        data.extend_from_slice(format!("{} {}=", len, key).as_bytes());
+        data.extend_from_slice(value);
+        data.push(b'\n');
+    }
+    if data.is_empty() {
+        return Ok(());
+    }
+    let mut header = Header::new_ustar();
+    header.set_path("PaxHeaders")?;
+    header.set_size(data.len() as u64);
+    header.set_entry_type(EntryType::XHeader);
+    header.set_cksum();
+    b.append(&header, &data[..])
+}
+
 impl Packing<'_> {
     /// Archive what the folder at `path` holds; `rel` is where it is in the
     /// archive and `above` the key its own entries are encrypted with.
@@ -158,7 +196,7 @@ impl Packing<'_> {
         if key_root {
             records.push((KEY_ROOT.into(), b"1".to_vec()));
         }
-        b.append_pax_extensions(records.iter().map(|(k, v)| (k.as_str(), v.as_slice())))?;
+        append_pax(b, &records)?;
         if kind.is_dir() {
             header.set_entry_type(EntryType::Directory);
             b.append_data(&mut header, rel, io::empty())?;

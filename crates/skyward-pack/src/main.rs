@@ -106,6 +106,16 @@ enum Cmd {
     },
 }
 
+/// Write a file into the ramdisk, replacing one already there, so an image the
+/// packer made earlier can be built on again.
+fn put(rd: &mut Ramdisk, path: &str, mode: u32, data: Vec<u8>) -> Result<()> {
+    match rd.find(path) {
+        Some(e) if e.mode & 0o170000 == 0o100000 => rd.replace(path, data),
+        Some(_) => anyhow::bail!("{path} is in the ramdisk and is not a regular file"),
+        None => rd.add(path, mode, data),
+    }
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::List { image } => list(&image),
@@ -144,17 +154,17 @@ fn main() -> Result<()> {
             for command in paths::COMMANDS {
                 rd.link(command, recovery)?;
             }
-            rd.add(paths::SYSTEM_INIT, 0o755, read(&system_init)?)?;
-            rd.add(paths::CONFIG, 0o644, read(&config)?)?;
-            rd.add(paths::FONT, 0o644, read(&font)?)?;
-            rd.add(paths::MONO, 0o644, read(&mono)?)?;
-            rd.add(paths::MONO_LICENSE, 0o644, read(&mono_license)?)?;
+            put(&mut rd, paths::SYSTEM_INIT, 0o755, read(&system_init)?)?;
+            put(&mut rd, paths::CONFIG, 0o644, read(&config)?)?;
+            put(&mut rd, paths::FONT, 0o644, read(&font)?)?;
+            put(&mut rd, paths::MONO, 0o644, read(&mono)?)?;
+            put(&mut rd, paths::MONO_LICENSE, 0o644, read(&mono_license)?)?;
             // A stock ramdisk may run logd without any scheduling profiles,
             // and logd stops as soon as it cannot find the one it asks for.
             if rd.find(paths::TASK_PROFILES).is_none() {
-                rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
+                put(&mut rd, paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
-            rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
+            put(&mut rd, paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
             // On an unlocked device adbd keeps root when ro.secure is 0 and
             // lets any computer in without authorization when ro.adb.secure is
             // 0; init lets a later line of a property file override an earlier
