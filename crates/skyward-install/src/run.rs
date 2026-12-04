@@ -998,6 +998,19 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
     let mut bar = Bar::default();
     let thousandths = |bar: &Bar| bar.share(started.elapsed()).map(|share| (share * 1000.0).round() as u16);
     let (mut shown, mut told) = (None, Instant::now());
+    // How many lines of the script have been put in the kernel log. The
+    // script's own log keeps them all; the kernel's ring is small, and a full
+    // system's updater says enough to flush it and lose what came before.
+    let mut said = 0usize;
+    let say = |said: &mut usize, line: &str| {
+        if *said < 160 {
+            *said += 1;
+            let _ = skyward_sys::kmsg(&format!("script: {line}"));
+        } else if *said == 160 {
+            *said += 1;
+            let _ = skyward_sys::kmsg("script: the rest is in /skyward/run/install-script.log");
+        }
+    };
     let mut wipe_cache = false;
     let mut ended = None;
     let mut others_ended = false;
@@ -1014,11 +1027,21 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
                 writeln!(log, "[asked for the cache partition to be erased after]").context("write the log")?;
                 wipe_cache = true;
             }
-            Ok(Said::Request(Request::Log(text))) => writeln!(log, "{text}").context("write the log")?,
+            Ok(Said::Request(Request::Log(text))) => {
+                writeln!(log, "{text}").context("write the log")?;
+                say(&mut said, &text);
+            }
             Ok(Said::Request(Request::Other(what))) => writeln!(log, "[asked for {what}]").context("write the log")?,
             Ok(Said::Request(moving)) => bar.hear(&moving, started.elapsed()),
             Ok(Said::Unknown(line)) => writeln!(log, "[unknown request] {line}").context("write the log")?,
-            Ok(Said::Output(line)) => writeln!(log, "{line}").context("write the log")?,
+            Ok(Said::Output(line)) => {
+                writeln!(log, "{line}").context("write the log")?;
+                // Said on stderr too, so the recovery's own log keeps it:
+                // the script's log lives in the ramdisk and a restart takes
+                // it, and a write that stops at half its bar leaves nothing
+                // to say which step it got to (2026-12-03 on the phone).
+                say(&mut said, &line);
+            }
             Err(RecvTimeoutError::Timeout) => {}
             // Every output has closed: the script, and all it ran, are done.
             Err(RecvTimeoutError::Disconnected) => break,

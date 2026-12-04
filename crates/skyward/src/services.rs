@@ -506,9 +506,16 @@ pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
         // all change it), and what is locked is which files the process has
         // mapped, not how the configuration writes its path (2026-11-30 on
         // the phone: not one `kept` line, and `/vendor` would not unmount).
-        let pid = match running(&s.path) {
+        // A program started through a script has the script as its path and
+        // the program itself as its first word: `km.sh` runs the key services
+        // that way, so what `/proc` holds is the program, not the script.
+        let real = s.args.first().filter(|a| a.starts_with('/')).cloned();
+        let by_name = |name: &str| running_named(name);
+        let pid = match running(&s.path).or_else(|| real.as_deref().and_then(running)) {
             Some(pid) => pid,
-            None => match Path::new(&s.path).file_name().and_then(|n| n.to_str()).and_then(running_named) {
+            None => match Path::new(&s.path).file_name().and_then(|n| n.to_str()).and_then(by_name)
+                .or_else(|| real.as_deref().and_then(|r| Path::new(r).file_name()).and_then(|n| n.to_str()).and_then(by_name))
+            {
                 Some(pid) => {
                     let _ = skyward_sys::kmsg(&format!("pin: {} is found by its name, not its path", s.path));
                     pid
@@ -538,6 +545,17 @@ pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
         services.len(),
         files.len()
     ));
+    // Which of them were looked at, and which were left out: a list that
+    // locks nothing says a partition will not come off, and this is what tells
+    // whether the programs were not found or were never asked about.
+    for s in services {
+        let _ = skyward_sys::kmsg(&format!(
+            "pin: {} is {}{}",
+            s.path,
+            if s.oneshot { "run once, so nothing of it stays" } else { "kept running" },
+            if running(&s.path).is_some() { ", and it is running" } else { ", and it is not found by its path" }
+        ));
+    }
     let mut busy: Vec<PathBuf> = Vec::new();
     for file in files {
         let Some(m) = mounted.iter().find(|m| file.starts_with(&m.mount_point)) else {

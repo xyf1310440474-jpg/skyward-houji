@@ -395,9 +395,23 @@ pub fn mounted_partitions(slot: Slot) -> Result<Vec<Mounted>> {
 /// the tree, and those files and its device stay until let go. /metadata
 /// stays mounted for the update.
 pub fn release_partitions(slot: Slot, busy: &[PathBuf]) -> Result<()> {
-    for m in mounted_partitions(slot)?.into_iter().rev() {
+    let mounted = mounted_partitions(slot)?;
+    // Said for each one before it is taken away: an unmount that hangs leaves
+    // nothing behind to say which partition it was, and a page that stops at
+    // a spinner gives no more than that (2026-12-03 on the phone: an install
+    // stopped at half its bar with the kernel log showing the pin and then
+    // nothing).
+    let _ = skyward_sys::kmsg(&format!(
+        "taking {} partition(s) away, {} of them in use: {}",
+        mounted.len(),
+        busy.len(),
+        mounted.iter().map(|m| m.partition.as_str()).collect::<Vec<_>>().join(", ")
+    ));
+    for m in mounted.into_iter().rev() {
+        let _ = skyward_sys::kmsg(&format!("taking {} away from {}", m.partition, m.mount_point.display()));
         if busy.contains(&m.mount_point) {
-            mount::umount_detach_over(&m.mount_point)?;
+            mount::umount_detach_over(&m.mount_point).with_context(|| format!("detach {}", m.mount_point.display()))?;
+            let _ = skyward_sys::kmsg(&format!("{} is detached; its device stays for what still holds it", m.partition));
         } else {
             // A shared mount (propagation) reports EBUSY on a plain umount
             // even with no process holding it. Fall back to a lazy detach
@@ -407,10 +421,20 @@ pub fn release_partitions(slot: Slot, busy: &[PathBuf]) -> Result<()> {
             // refs drain, so unmap would report EBUSY too; it is skipped
             // here, exactly as the busy branch does.
             match mount::umount_over(&m.mount_point) {
-                Ok(()) => snapshots::unmap_snapshot(&m.partition)?,
+                Ok(()) => {
+                    let _ = skyward_sys::kmsg(&format!("{} is unmounted; its snapshot goes next", m.partition));
+                    snapshots::unmap_snapshot(&m.partition)?;
+                    let _ = skyward_sys::kmsg(&format!("{} is unmapped", m.partition));
+                }
                 Err(e) if is_busy(&e) => {
-                    eprintln!("{} is in use, so it only leaves the tree: {e:#}", m.mount_point.display());
-                    mount::umount_detach_over(&m.mount_point)?;
+                    // Said in the kernel log, not on stderr: a recovery keeps
+                    // no one to read what it writes there.
+                    let _ = skyward_sys::kmsg(&format!(
+                        "{} is in use, so it only leaves the tree: {e:#}",
+                        m.mount_point.display()
+                    ));
+                    mount::umount_detach_over(&m.mount_point).with_context(|| format!("detach {}", m.mount_point.display()))?;
+                    let _ = skyward_sys::kmsg(&format!("{} is detached; its device stays for what still holds it", m.partition));
                 }
                 Err(e) => return Err(e).with_context(|| format!("unmount {}", m.mount_point.display())),
             }

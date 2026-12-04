@@ -261,7 +261,17 @@ impl Packing<'_> {
             }
             header.set_entry_type(EntryType::Regular);
             header.set_size(meta.len());
-            let file = File::open(path)?;
+            // A file that will not open is left out rather than failing the
+            // whole archive: the data partition holds files held under keys
+            // the recovery does not have (the memory extension's own among
+            // them), and one of those must not cost the backup.
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(e) => {
+                    eprintln!("{} is left out of the archive: {e}", path.display());
+                    return Ok(());
+                }
+            };
             let feed = Feed { file, left: meta.len(), done: &mut self.done, cancel: self.cancel, progress: &mut *self.progress };
             b.append_data(&mut header, rel, feed)?;
         } else {

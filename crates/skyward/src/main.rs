@@ -566,6 +566,16 @@ pub(crate) fn servers() -> skyward_net::http::Servers {
 
 static SERVERS: std::sync::OnceLock<skyward_net::http::Servers> = std::sync::OnceLock::new();
 
+/// The phone's own programs the recovery started, the ones the partitions
+/// name for its keys among them: what has to be locked in memory before the
+/// slot's partitions are written over. The bringing-up works them out on its
+/// own thread, and the pages take them from here once it is done.
+static PROGRAMS: std::sync::OnceLock<std::sync::Mutex<Vec<skyward_config::Service>>> = std::sync::OnceLock::new();
+
+fn programs_kept() -> &'static std::sync::Mutex<Vec<skyward_config::Service>> {
+    PROGRAMS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
 /// Take the WLAN's thread the bringing-up started, if it did.
 pub(crate) fn take_wlan() -> Option<crate::wlan::Worker> {
     WLAN.get().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
@@ -1041,7 +1051,16 @@ fn recovery() -> Result<()> {
             // partitions the system asks for, as in Android's own recovery:
             // erasing them, which may take super with them, and undoing
             // shared blocks, which writes to the slot's own.
+            // What the pages are given: the configuration's programs at once,
+            // and the phone's own as the bringing-up works them out. The pages
+            // read them when they need them rather than keeping a copy, so
+            // that the ones the partitions name for its keys are there too --
+            // they are what holds `/vendor` down, and without them an install
+            // stops at its unmount (2026-12-03 on the phone: an install of a
+            // full system stopped at half its bar, the kernel log showing
+            // `pin: 3 program(s) named, 0 file(s)` and then nothing).
             let programs = cfg.services.clone();
+            *programs_kept().lock().unwrap_or_else(|e| e.into_inner()) = programs.clone();
             // The screen comes up first: mapping super, mounting the slot's
             // partitions, loading the drivers and starting the phone's own
             // services takes seconds, and until the screen is drawn the phone
@@ -1118,6 +1137,11 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
                 skyward_sys::kmsg(&format!("devices not brought up: {e:#}"))?;
             }
             skyward_sys::kmsg(&format!("brought up in {:.2} s", started.elapsed().as_secs_f64()))?;
+            // Kept where the pages can reach them: what has to be locked in
+            // memory before the slot's partitions are written over is the
+            // phone's own programs, and the ones the partitions name for its
+            // keys are among them.
+            *programs_kept().lock().unwrap_or_else(|e| e.into_inner()) = programs.clone();
             Ok(programs)
         }
         Err(e) => {

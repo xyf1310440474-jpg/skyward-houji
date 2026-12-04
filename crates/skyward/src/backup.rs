@@ -63,8 +63,13 @@ const APPS_FOLDERS_IN_STORAGE: [&str; 2] = ["*/Android", "obb"];
 /// what the system makes again, its caches, compiled code and the updates
 /// it downloaded; and the second system, which lies where /metadata keeps
 /// it.
-const DATA_SKIPPED: [&str; 21] = [
+const DATA_SKIPPED: [&str; 22] = [
     "media",
+    // Memory extension: the file the system swaps into, which takes many
+    // gigabytes and is no one's to keep. It is held under a key the recovery
+    // does not have, so reading it fails with `Required key not available`
+    // and stops the whole backup (2026-12-03 on the phone).
+    "extm",
     "lost+found",
     "per_boot",
     "unencrypted",

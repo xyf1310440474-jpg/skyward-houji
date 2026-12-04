@@ -365,10 +365,10 @@ fn list_otg(app: &mut App, folder: String) -> Result<()> {
 }
 
 fn list_place(app: &mut App, place: Place, folder: String) -> Result<()> {
-    // The picker's own reading: names first, and only what it keeps looked at,
-    // because `/sdcard` is a FUSE mount where each look is a call into another
-    // process (see `read_folder_picker`).
-    let files = read_folder_picker(&in_place(place, &folder)).map_err(|e| format!("{e:#}"));
+    // Every entry, as the file manager reads a folder: the page is where a
+    // package or an image is chosen, and which of them is worth installing is
+    // the installer's to say, not this listing's to hide.
+    let files = read_folder(&in_place(place, &folder)).map_err(|e| format!("{e:#}"));
     app.set_place(place, folder, files, unix_now()?);
     Ok(())
 }
@@ -1161,81 +1161,6 @@ fn read_folder(path: &Path) -> Result<Vec<FileRow>> {
     Ok(rows)
 }
 
-/// The folder at `path` as the page that chooses a file to install lists it:
-/// only folders and the files a package or a picture can be are kept, and the
-/// rest are dropped by name alone.
-///
-/// `/sdcard` in a recovery is a FUSE mount: every `file_type()` or
-/// `symlink_metadata()` is a real call into another process, and a folder of
-/// a few hundred entries takes seconds to tens of seconds (2026-11-28 on the
-/// phone: opening the picker froze the page, with the drawing thread and the
-/// worker both queued on the same FUSE queue). So the first pass reads names
-/// only: one with no extension is taken as a folder (DCIM, Download and
-/// Pictures on `/sdcard` are all like that), and one with an extension is
-/// judged by it. Only what is kept is looked at afterwards, which is a
-/// handful of entries instead of all of them.
-fn read_folder_picker(path: &Path) -> Result<Vec<FileRow>> {
-    read_folder_filtered(path, &|name: &str, dir: bool| {
-        dir || is_picture(name) || name.to_ascii_lowercase().ends_with(".json")
-    })
-}
-
-/// [`read_folder`], keeping only what `keep` says to keep. Each kept entry is
-/// then read as [`read_folder`] reads it, so the page shows a folder's count
-/// and a file's size; one gone by the time it is looked at is left out.
-fn read_folder_filtered(path: &Path, keep: &dyn Fn(&str, bool) -> bool) -> Result<Vec<FileRow>> {
-    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
-    let mut kept: Vec<(String, bool)> = Vec::new();
-    for entry in fs::read_dir(path).with_context(|| format!("read {}", path.display()))? {
-        let Ok(entry) = entry else { continue };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        // A name with a dot after its first character has an extension; one
-        // without is taken as a folder, which is what the pickers show.
-        let dot = name.rfind('.');
-        let dir = dot.is_none_or(|at| at == 0);
-        if keep(&name, dir) {
-            kept.push((name, dir));
-        }
-    }
-    let mut rows = Vec::new();
-    for (name, was_folder) in kept {
-        let full = path.join(&name);
-        let meta = match fs::symlink_metadata(&full) {
-            Ok(meta) => meta,
-            Err(e) if gone(&e) => continue,
-            // The name said folder and it is not: a FUSE mount says so, and
-            // the entry is left out rather than failing the whole page.
-            Err(_) => continue,
-        };
-        let kind = if meta.is_dir() {
-            let items = match fs::read_dir(&full) {
-                Ok(inside) => Some(inside.count()),
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
-                Err(e) if gone(&e) => continue,
-                Err(_) => None,
-            };
-            FileKind::Folder { items }
-        } else if meta.is_file() {
-            FileKind::File
-        } else {
-            // A pipe, a socket, a device: nothing to install from.
-            continue;
-        };
-        // A name the extension called a file that turned out to be a folder,
-        // or the other way about, still shows as what it is.
-        let _ = was_folder;
-        rows.push(FileRow { name, kind, size: meta.len(), modified: meta.mtime(), mode: meta.mode(), uid: meta.uid(), gid: meta.gid() });
-    }
-    rows.sort_by_key(|r| (!matches!(r.kind, FileKind::Folder { .. }), r.name.to_lowercase()));
-    Ok(rows)
-}
-
-/// Whether `name` is a picture, by its extension.
-fn is_picture(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"].iter().any(|ext| lower.ends_with(ext))
-}
-
 /// The slot's logical partitions and how each shows now, for the mount page.
 /// A mounted partition is in use when a program holds it, or when one of
 /// `services` this phone's build of the hardware runs is run from it: those
@@ -1307,7 +1232,16 @@ fn detach(services: Vec<Service>) -> Detach {
     Box::new(move || {
         let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
         let mounted = skyward_vab::mounted_partitions(slot)?;
-        let busy = services::pin(&services, &mounted)?;
+        // The list the bringing-up worked out, with the phone's own programs
+        // the partitions name for its keys, rather than the one the pages were
+        // opened with: those are the programs that hold `/vendor` down.
+        let mut all = crate::programs_kept().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for s in services {
+            if !all.iter().any(|k| k.path == s.path) {
+                all.push(s);
+            }
+        }
+        let busy = services::pin(&all, &mounted)?;
         skyward_vab::release_partitions(slot, &busy)
     })
 }
@@ -3274,8 +3208,22 @@ impl Pages<'_> {
                         Err(e) => skyward_sys::kmsg(&format!("the screen lock was not kept: {e:#}"))?,
                     }
                 }
+                // The screen lock kept from before opens the user's own files
+                // without anyone typing it. A wrong one is not tried again: the
+                // secure world counts it against the user, so this is tried
+                // once a start and never with a lock that has already failed.
                 if !self.tried_remembered && !self.closed.is_empty() {
                     self.tried_remembered = true;
+                    if let Some(credential) = self.remembered.clone()
+                        && let Some(user) = self.closed.first().map(|c| c.user)
+                    {
+                        self.attempt_was_remembered = true;
+                        skyward_sys::kmsg(&format!(
+                            "the screen lock kept from before is tried for user {user}, without anyone typing it"
+                        ))?;
+                        let job = decrypt::Job::Unlock { closed: self.closed.clone(), user, credential };
+                        self.start_or_wait(job)?;
+                    }
                 }
             }
             decrypt::Ended::Opened(Err(why)) => {
