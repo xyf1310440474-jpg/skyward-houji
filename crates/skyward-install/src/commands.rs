@@ -14,6 +14,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 
 pub mod avbctl;
+pub mod lptools;
 mod resetprop;
 mod sevenzip;
 mod unzip;
@@ -38,6 +39,7 @@ fn command(name: &OsStr) -> Option<Command> {
     match name.to_str()? {
         "7za" => Some(sevenzip::run),
         "avbctl" => Some(avbctl::run),
+        "lptools" => Some(lptools::run),
         "resetprop" => Some(resetprop::run),
         "unzip" => Some(unzip::run),
         "zstd" => Some(zstandard::run),

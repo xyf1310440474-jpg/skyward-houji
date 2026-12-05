@@ -19,6 +19,7 @@ use crate::{Command, Event, Failure, Options, Outcome, Reflash, Refusal, Stage, 
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use skyward_sys::worker::{Teller, Worker};
 use skyward_sys::{kmsg, prop};
+use skyward_lp;
 use skyward_vab::{Slot, SlotMaps, SnapshotState};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -555,6 +556,31 @@ fn describe(package: &Package) -> String {
     }
 }
 
+/// Lift every group's maximum size in this slot's super metadata.
+///
+/// A ported ROM can declare a group larger than the phone's super actually
+/// has; update_engine checks that upper bound before it writes and refuses
+/// the whole update as a write error. OrangeFox's lptools has an
+/// `unlimited-group` command for exactly this. The bound is only a ceiling on
+/// allocation, so removing it changes no partition's place or size.
+fn make_groups_unlimited(slot: Slot) -> Result<()> {
+    let dev = std::path::Path::new("/dev/block/by-name/super");
+    let mut md = skyward_lp::read(&dev, slot.number())?;
+    if md.groups.iter().all(|g| g.maximum_size == 0) {
+        return Ok(());
+    }
+    let before: Vec<(String, u64)> = md.groups.iter().map(|g| (g.name.clone(), g.maximum_size)).collect();
+    for g in &mut md.groups {
+        g.maximum_size = 0;
+    }
+    skyward_lp::write(&dev, &md, &[slot.number()])?;
+    let _ = kmsg(&format!(
+        "install: super groups made unlimited: {}",
+        before.iter().map(|(n, s)| format!("{n} was {s}")).collect::<Vec<_>>().join(", ")
+    ));
+    Ok(())
+}
+
 fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Result<Done> {
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
     if let Err(refusal) = package::check(update, &phone(slot)?) {
@@ -585,6 +611,15 @@ fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Res
     let kept = hold(ctx, slot)?;
     installed_boot_set()?;
     detach_once(ctx)?;
+    // Some ported ROMs declare groups larger than this phone's super can
+    // hold; update_engine refuses them before writing anything (2026-12-05:
+    // "maximum size of all groups (10458497024) has exceeded allocatable
+    // space (8320450560)"). OrangeFox gets past this with lptools'
+    // unlimited-group, so lift the limit here too: a group's maximum size is
+    // only an upper bound on what may be allocated, not the layout itself.
+    if let Err(e) = make_groups_unlimited(slot) {
+        let _ = kmsg(&format!("install: super groups left as they are: {e:#}"));
+    }
     // update_engine mounts /metadata itself, as in the stock recovery, keeps
     // the update's state there, and unmounts it when done. The recovery
     // reads the state from it read-only again afterwards.

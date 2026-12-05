@@ -452,6 +452,17 @@ pub fn unmap_snapshot(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// [`unmap_snapshot`], but for a device still held open: it goes once its
+/// last user lets go, and the script writing whole `super` gets its space.
+pub fn unmap_snapshot_deferred(name: &str) -> Result<()> {
+    for dev in [name.to_string(), format!("{name}-cow"), format!("{name}-cow-img"), format!("{name}-base"), format!("{name}-src")] {
+        if dm::status(&dev)?.is_some() {
+            dm::remove_deferred(&dev)?;
+        }
+    }
+    Ok(())
+}
+
 /// Take away the copy-on-write devices of partition `name`'s snapshot, as
 /// libsnapshot deletes a snapshot in recovery: its status and its image
 /// stay for the system to delete.

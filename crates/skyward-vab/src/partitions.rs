@@ -411,7 +411,11 @@ pub fn release_partitions(slot: Slot, busy: &[PathBuf]) -> Result<()> {
         let _ = skyward_sys::kmsg(&format!("taking {} away from {}", m.partition, m.mount_point.display()));
         if busy.contains(&m.mount_point) {
             mount::umount_detach_over(&m.mount_point).with_context(|| format!("detach {}", m.mount_point.display()))?;
-            let _ = skyward_sys::kmsg(&format!("{} is detached; its device stays for what still holds it", m.partition));
+            // The script that writes whole `super` needs these logical devices
+            // gone, not just out of the tree: remove them once their last
+            // user lets go (2026-12-05 on the phone).
+            snapshots::unmap_snapshot_deferred(&m.partition)?;
+            let _ = skyward_sys::kmsg(&format!("{} is detached and its device is going away", m.partition));
         } else {
             // A shared mount (propagation) reports EBUSY on a plain umount
             // even with no process holding it. Fall back to a lazy detach
@@ -434,7 +438,8 @@ pub fn release_partitions(slot: Slot, busy: &[PathBuf]) -> Result<()> {
                         m.mount_point.display()
                     ));
                     mount::umount_detach_over(&m.mount_point).with_context(|| format!("detach {}", m.mount_point.display()))?;
-                    let _ = skyward_sys::kmsg(&format!("{} is detached; its device stays for what still holds it", m.partition));
+                    snapshots::unmap_snapshot_deferred(&m.partition)?;
+                    let _ = skyward_sys::kmsg(&format!("{} is detached and its device is going away", m.partition));
                 }
                 Err(e) => return Err(e).with_context(|| format!("unmount {}", m.mount_point.display())),
             }

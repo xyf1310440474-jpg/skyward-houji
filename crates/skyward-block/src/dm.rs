@@ -141,6 +141,7 @@ const fn request(nr: u32) -> u32 {
 
 const DM_DEV_CREATE: u32 = request(3);
 const DM_DEV_REMOVE: u32 = request(4);
+const DM_DEFERRED_REMOVE: u32 = 1 << 17;
 const DM_DEV_SUSPEND: u32 = request(6);
 const DM_DEV_STATUS: u32 = request(7);
 const DM_TABLE_LOAD: u32 = request(9);
@@ -298,6 +299,18 @@ mod sys {
         call(&control()?, DM_DEV_REMOVE, io.as_mut_bytes()).with_context(|| format!("remove device-mapper device {name}"))
     }
 
+    /// Remove a device that is still held open, once its last user lets go.
+    /// An install writes whole `super` from a script, so the logical devices
+    /// mapped over it have to go even while recovery's own programs still
+    /// hold files on them (2026-12-05 on the phone: a ROM write stopped at
+    /// half its bar with four partitions only detached).
+    pub fn remove_deferred(name: &str) -> Result<()> {
+        let mut io = DmIoctl::new(name)?;
+        io.flags = DM_DEFERRED_REMOVE;
+        call(&control()?, DM_DEV_REMOVE, io.as_mut_bytes())
+            .with_context(|| format!("remove device-mapper device {name} later"))
+    }
+
     /// Give device `name`, which may be in use, `targets` as its table,
     /// read-only or not: the device is suspended while the table is
     /// swapped in, and resumes with it.
@@ -421,6 +434,10 @@ mod sys {
         bail!("this host has no device-mapper to remove {name}")
     }
 
+    pub fn remove_deferred(name: &str) -> Result<()> {
+        bail!("this host has no device-mapper to remove {name}")
+    }
+
     pub fn reload(name: &str, _targets: &[Target], _readonly: bool) -> Result<()> {
         bail!("this host has no device-mapper to reload {name}")
     }
@@ -434,7 +451,7 @@ mod sys {
     }
 }
 
-pub use sys::{activate, create, readonly, reload, remove, status, table, table_status, target_version};
+pub use sys::{activate, create, readonly, reload, remove, remove_deferred, status, table, table_status, target_version};
 
 #[cfg(test)]
 mod tests {
